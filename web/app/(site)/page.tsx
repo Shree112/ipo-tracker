@@ -2,19 +2,18 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import HomeList, { type HomeRow } from "@/components/HomeList";
 import { addDays, crore, fmtDate, fmtWhen, pct, sizeSplit, stageOf, times, todayIST } from "@/lib/format";
-import { describeRules, listIssues, matchesFor, rulesFor, type Board, type IssueRow, type Match } from "@/lib/queries";
+import { describeRules, GMP_LABEL, listIssues, matchesFor, primaryGmp, rulesFor, type Board, type IssueRow, type Match } from "@/lib/queries";
 import { getViewer, viewerId } from "@/lib/viewer";
 import AlertsPitch from "@/components/AlertsPitch";
 import Ticker from "@/components/Ticker";
 
 export const dynamic = "force-dynamic";
 
-const SRC: Record<string, string> = { investorgain: "InvestorGain", ipowatch: "IPO Watch" };
 
 function toRow(i: IssueRow, today: string, m: Match | undefined): HomeRow {
   const stage = stageOf(i.open_date, i.close_date, i.listing_date, today);
   const all = i.gmp_latest ?? [];
-  const g = all.find((x) => x.source === "investorgain") ?? all[0] ?? null;
+  const g = primaryGmp(all);
   const other = all.find((x) => x.source !== g?.source);
   const radar = m !== undefined;
   const kept = radar && m.sticky && m.reasons.length === 0;
@@ -34,7 +33,7 @@ function toRow(i: IssueRow, today: string, m: Match | undefined): HomeRow {
     status: i.status,
     allotment: i.allotment,
     gmp: g ? pct(g.gmp_pct) : "–",
-    gmpSub: other ? `${SRC[other.source]} ${pct(other.gmp_pct)}` : g ? fmtWhen(g.observed_at, today) : "no quote",
+    gmpSub: other ? `${GMP_LABEL[other.source]} ${pct(other.gmp_pct)}` : g ? fmtWhen(g.observed_at, today) : "no quote",
     gmpTone: kept ? "warn" : "",
     spark: [...(i.spark ?? [])].reverse(),
     listingGain: stage.key === "listed" && i.listing_gain_pct !== null ? `${i.listing_gain_pct >= 0 ? "+" : ""}${pct(i.listing_gain_pct)}` : null,
@@ -80,7 +79,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ w
   // a live example for the pitch: the open issue with the highest GMP
   const ex = issues
     .filter((i) => i.open_date && i.close_date && i.open_date <= today && today <= i.close_date)
-    .map((i) => ({ i, g: (i.gmp_latest ?? []).find((x) => x.source === "investorgain") ?? i.gmp_latest?.[0] }))
+    .map((i) => ({ i, g: primaryGmp(i.gmp_latest) }))
     .filter((x) => x.g)
     .sort((a, b) => b.g!.gmp_pct - a.g!.gmp_pct)[0];
   const example = ex
@@ -95,7 +94,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ w
   // live GMPs for the ticker: everything open or about to open, biggest first
   const ticker = issues
     .filter((i) => i.close_date && i.close_date >= today && i.open_date && i.open_date <= addDays(today, 3))
-    .map((i) => ({ i, g: (i.gmp_latest ?? []).find((x) => x.source === "investorgain") ?? i.gmp_latest?.[0] }))
+    .map((i) => ({ i, g: primaryGmp(i.gmp_latest) }))
     .filter((x) => x.g)
     .sort((a, b) => b.g!.gmp_pct - a.g!.gmp_pct)
     .map(({ i, g }) => ({

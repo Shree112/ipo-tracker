@@ -68,7 +68,8 @@ def page_url(i: dict, src: str = "email") -> str | None:
     # ?src= lets the site count visits that came from a digest (see the admin dashboard)
     return f"{SITE_URL}/issue/{i['slug']}?src={src}" if SITE_URL else None
 STALE_HOURS = 36
-SOURCE_LABEL = {"investorgain": "InvestorGain", "ipowatch": "IPO Watch"}
+GMP_SOURCES = ("ipomarket", "investorgain", "ipowatch")  # preference order
+SOURCE_LABEL = {"ipomarket": "IPO Market", "investorgain": "InvestorGain", "ipowatch": "IPO Watch"}
 
 
 def ist_start(d: date) -> datetime:
@@ -123,7 +124,7 @@ def load(conn, today: date) -> list[dict]:
         t1 = ist_start(i["open_date"] - timedelta(days=1))
         today0 = ist_start(today)
         per_source = {}
-        for src in ("investorgain", "ipowatch"):
+        for src in GMP_SOURCES:
             mine = [r for r in rs if r["source"] == src]
             if not mine:
                 continue
@@ -193,7 +194,7 @@ def enrich(conn, today: date, ids: list[int]) -> list[dict]:
     for i in issues:
         rs = by_issue.get(i["id"], [])
         per_source = {}
-        for src in ("investorgain", "ipowatch"):
+        for src in GMP_SOURCES:
             mine = [r for r in rs if r["source"] == src]
             if mine:
                 before = [r for r in mine if r["observed_at"] < today0]
@@ -283,10 +284,13 @@ def sub_summary(sub: dict) -> str:
 
 
 def primary_gmp(i: dict):
-    """(source, stats) - InvestorGain first, IPO Watch as fallback."""
-    for src in ("investorgain", "ipowatch"):
-        if src in i["per_source"]:
-            return src, i["per_source"][src]
+    """(source, stats) - IPO Market first, then InvestorGain, then IPO Watch;
+    a source whose latest reading is stale gives way to a fresh one."""
+    for want_fresh in (True, False):
+        for src in GMP_SOURCES:
+            s = i["per_source"].get(src)
+            if s and (not want_fresh or not s["stale"]):
+                return src, s
     return None, None
 
 

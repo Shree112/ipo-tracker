@@ -270,6 +270,11 @@ ALTER TABLE gmp_history ADD COLUMN IF NOT EXISTS capture_mode text NOT NULL DEFA
 ALTER TABLE gmp_history ADD COLUMN IF NOT EXISTS observed_precision text NOT NULL DEFAULT 'minute'
   CHECK (observed_precision IN ('minute','day'));
 ALTER TABLE issues ADD COLUMN IF NOT EXISTS ipowatch_url text;
+-- IPO Market (ipomarket.in): the primary GMP source since Dec 2026
+ALTER TABLE issues ADD COLUMN IF NOT EXISTS ipomarket_url text;
+ALTER TABLE gmp_history DROP CONSTRAINT IF EXISTS gmp_history_source_check;
+ALTER TABLE gmp_history ADD CONSTRAINT gmp_history_source_check
+  CHECK (source IN ('ipomarket','investorgain','ipowatch','chittorgarh'));
 
 
 -- ============================================================
@@ -436,7 +441,11 @@ FROM issues i
 LEFT JOIN LATERAL (
   SELECT h.gmp_pct, h.gmp_amount FROM gmp_history h
   WHERE h.issue_id = i.id AND h.gmp_pct IS NOT NULL
-  ORDER BY (h.source = 'investorgain') DESC, h.observed_at DESC LIMIT 1) g ON true
+  -- a fresh reading (last 36h) beats a stale one; among fresh ones IPO Market
+  -- first, then InvestorGain, then IPO Watch
+  ORDER BY (h.observed_at > now() - interval '36 hours') DESC,
+           CASE h.source WHEN 'ipomarket' THEN 0 WHEN 'investorgain' THEN 1 ELSE 2 END,
+           h.observed_at DESC LIMIT 1) g ON true
 LEFT JOIN LATERAL (
   SELECT max(h.gmp_pct)    FILTER (WHERE h.observed_at >= ((i.open_date - 1)::timestamp AT TIME ZONE 'Asia/Kolkata')) AS peak_pct_t1,
          max(h.gmp_pct)    FILTER (WHERE h.observed_at >= (i.open_date::timestamp AT TIME ZONE 'Asia/Kolkata'))      AS peak_pct_open,

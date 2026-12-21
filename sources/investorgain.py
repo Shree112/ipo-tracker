@@ -411,9 +411,34 @@ def _objects(html: str | None) -> list | None:
     return out or None
 
 
+def _records(flight: str) -> list[dict]:
+    """Every issue record in the payload. InvestorGain keeps it at
+    ipoData[0]; Chittorgarh's own issue page (same company, same data) has a
+    short ipoData plus the full record under pageInfo."""
+    out = []
+    for m in re.finditer(r'"(ipoData|pageInfo)":', flight):
+        try:
+            val, _ = json.JSONDecoder().raw_decode(flight[m.end():].lstrip())
+        except ValueError:
+            continue
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            out.append(val[0])
+        elif isinstance(val, dict):
+            out.append(val)
+    return out
+
+
+def _detail_record(flight: str) -> dict:
+    """The record that carries the research blocks (anchor book, financials)."""
+    recs = _records(flight)
+    with_blocks = [r for r in recs if r.get("anchor_investor_detail") or r.get("financial")]
+    pool = with_blocks or recs
+    return max(pool, key=len) if pool else {}
+
+
 def parse_detail(html: str) -> dict[str, Any]:
     flight = flight_payload(html)
-    ipo = (_array(flight, "ipoData") or [None])[0] or {}
+    ipo = _detail_record(flight)
     kpis = {k: _num(ipo.get(src)) for k, src in _KPI_FIELDS.items()}
     return {
         "anchor": _anchor(_resolve(flight, ipo.get("anchor_investor_detail"))),

@@ -24,8 +24,8 @@ from sources.ipowatch import IST  # noqa: E402
 
 # source name -> (label, hours without a good run before it counts as down)
 SOURCES = {
+    "ipomarket-live": ("GMP from IPO Market", 4),
     "investorgain-light": ("Hourly GMP refresh (InvestorGain)", 4),
-    "ipowatch-live": ("IPO Watch GMP table", 6),
     "investorgain-subscription": ("Live subscription", 6),
     "investorgain-live": ("Twice-daily full refresh (IPO calendar)", 16),
 }

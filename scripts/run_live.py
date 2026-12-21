@@ -12,22 +12,29 @@ Three steps, each logged separately in scrape_run so one source failing is
 visible and doesn't stop the others:
 
   1. InvestorGain  live report -> each issue's page -> issues (calendar
-                   fields, mainboard only) + gmp_history (source investorgain)
-  2. IPO Watch     live mainboard table -> gmp_history (source ipowatch),
-                   matched onto issues by window + name/price
+                   fields, research) + gmp_history (source investorgain)
+  1b. IPO Market   the primary GMP source (ipomarket.in/gmp, mainboard + SME)
+                   -> gmp_history (source ipomarket), matched onto issues by
+                   window + name/price; issues waiting to list are read from
+                   their own IPO Market page
+  1c. Anchor book  backup: an issue whose anchor date has passed but has no
+                   anchor book yet is read from Chittorgarh's own issue page
+  2. (IPO Watch    no longer read live: its table kept changing layout and
+                   was often empty. Its GMP history stays; write_ipowatch is
+                   kept for the backfill.)
   2b. Subscription InvestorGain's live subscription report (QIB / SHNI / BHNI /
                    NII / retail / total, times subscribed) -> subscription table,
                    written only when a number moved
   3. T-1 freeze    for issues that have opened in the last 3 days and have no
                    t_minus_1 snapshot: the latest GMP observed BEFORE the open
-                   date, InvestorGain first, IPO Watch as fallback. Same rule
-                   as the backfill, so live and historical rows compare.
+                   date, IPO Market first, then InvestorGain, then IPO Watch.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -37,6 +44,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sources import base  # noqa: E402
 from sources import investorgain as ig  # noqa: E402
 from sources import ipowatch as iw  # noqa: E402
+from sources import ipomarket as im  # noqa: E402
+from sources import chittorgarh as cg  # noqa: E402
 from sources import anchor as anchor_mod  # noqa: E402
 
 TRIGGER_PCT = 10.0
@@ -212,6 +221,104 @@ def write_ipowatch(conn, rows: list[dict], issues: list[dict], log) -> list[str]
     return unmatched
 
 
+IM_PAGE_MAX = 8  # issue pages read per run for issues waiting to list
+
+
+def write_ipomarket(conn, rows: list[dict], known: list[dict], today: date, log) -> list[str]:
+    """IPO Market readings -> gmp_history (source ipomarket). Rows are keyed on
+    the site's own update time, so an unchanged reading writes nothing.
+    -> names of rows that match no tracked issue."""
+    fetched_at = datetime.now(im.IST)
+    unmatched, seen_ids = [], set()
+
+    def insert(cur, issue: dict, g: dict, raw: dict) -> None:
+        upper = issue.get("price_band_high") or g.get("price_band_high")
+        amt = g["gmp_amount"]
+        gpct = round(amt / float(upper) * 100, 3) if amt is not None and upper else g.get("gmp_pct")
+        cur.execute(
+            """INSERT INTO gmp_history (issue_id, source, observed_at, gmp_amount, gmp_pct,
+                                        est_listing_price, raw, capture_mode, observed_precision)
+               VALUES (%s,'ipomarket',%s,%s,%s,%s,%s,'live','minute')
+               ON CONFLICT (issue_id, source, observed_at) DO NOTHING""",
+            (issue["issue_id"], g["observed_at"], amt, gpct,
+             float(upper) + amt if amt is not None and upper else None,
+             json.dumps({**raw, "fetched_at": fetched_at.isoformat()})),
+        )
+        log.written += cur.rowcount
+
+    with conn.cursor() as cur:
+        for r in rows:
+            log.seen += 1
+            issue = im.match(r, known)
+            if issue is None:
+                unmatched.append(r["name"])
+                continue
+            seen_ids.add(issue["issue_id"])
+            if r.get("url"):
+                cur.execute("UPDATE issues SET ipomarket_url = COALESCE(ipomarket_url, %s) WHERE id = %s",
+                            (r["url"], issue["issue_id"]))
+                issue["ipomarket_url"] = issue.get("ipomarket_url") or r["url"]
+            if r["gmp_amount"] is None or r["observed_at"] is None:
+                continue  # listed without a quote yet
+            insert(cur, issue, r, {"row": r["raw"], "status": r["status"], "url": r["url"]})
+
+        # Closed issues drop off the GMP table but keep a quote on their own page
+        # until they list - the stretch where the GMP matters most.
+        waiting = [k for k in known
+                   if k["issue_id"] not in seen_ids and k.get("close_date")
+                   and k["close_date"] <= today and (k.get("listing_date") is None or k["listing_date"] >= today)
+                   and k["close_date"] >= today - timedelta(days=8)]
+        for k in waiting[:IM_PAGE_MAX]:
+            # an issue that closed before we first saw it on the table has no
+            # stored link yet: IPO Market's pages are /ipo/<company>-ipo
+            url = k.get("ipomarket_url") or im.guess_url(k["name"], k.get("board"))
+            try:
+                g = im.fetch_issue_gmp(url)
+            except base.FetchError:
+                continue
+            if g and g["gmp_amount"] is not None:
+                log.seen += 1
+                insert(cur, k, g, {"page": g["raw"], "url": url})
+                if not k.get("ipomarket_url"):
+                    cur.execute("UPDATE issues SET ipomarket_url = COALESCE(ipomarket_url, %s) WHERE id = %s",
+                                (url, k["issue_id"]))
+    return unmatched
+
+
+def fill_missing_anchors(conn, today: date, log) -> list[str]:
+    """Backup for the anchor book: an issue whose anchor bidding is done but
+    which still has no anchor book is read from Chittorgarh's own issue page
+    (same data InvestorGain shows, published there first)."""
+    filled = []
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT i.id, i.name, i.chittorgarh_id, i.investorgain_url
+               FROM issues i LEFT JOIN issue_detail d ON d.issue_id = i.id
+               WHERE i.chittorgarh_id IS NOT NULL AND NOT COALESCE(i.withdrawn, false)
+                 AND i.board = 'mainboard'
+                 AND COALESCE(i.anchor_date, i.open_date - 1) <= %s
+                 AND i.open_date BETWEEN %s AND %s
+                 AND (d.issue_id IS NULL OR d.anchor IS NULL OR d.anchor_summary IS NULL)""",
+            (today, today - timedelta(days=4), today + timedelta(days=3)),
+        )
+        todo = cur.fetchall()
+    for r in todo:
+        log.seen += 1
+        m = re.search(r"/gmp/([a-z0-9-]+)/\d+/", r["investorgain_url"] or "")
+        url = cg.ISSUE_URL.format(slug=m.group(1) if m else base.slugify(r["name"]) + "-ipo", cg_id=r["chittorgarh_id"])
+        try:
+            d = ig.parse_detail(base.get(url))
+        except (base.FetchError, ValueError) as exc:
+            filled.append(f"{r['name']}: Chittorgarh page failed ({str(exc)[:60]})")
+            continue
+        if not d.get("anchor"):
+            continue  # not published yet
+        write_detail(conn, r["id"], d)
+        log.written += 1
+        filled.append(f"{r['name']}: anchor book from Chittorgarh ({len(d['anchor']['investors'])} investors)")
+    return filled
+
+
 def freeze_t_minus_1(conn, today: date) -> list[str]:
     """Write the T-1 snapshot for issues that opened in the last three days."""
     frozen = []
@@ -232,7 +339,7 @@ def freeze_t_minus_1(conn, today: date) -> list[str]:
                 (issue["id"], ist_start(issue["open_date"])),
             )
             latest = {r["source"]: r for r in cur.fetchall()}
-            pick = latest.get("investorgain") or latest.get("ipowatch")
+            pick = latest.get("ipomarket") or latest.get("investorgain") or latest.get("ipowatch")
             if not pick:
                 frozen.append(f"{issue['name']}: NO GMP observed before open - snapshot skipped")
                 continue
@@ -382,7 +489,7 @@ def board(issues: list[dict], iw_rows: list[dict], today: date) -> None:
     live = [i for i in issues if i.get("close_date") is None or i["close_date"] >= today - timedelta(days=1)]
     live.sort(key=lambda i: (i.get("open_date") or date.max))
     print(f"\n--- mainboard board, {today:%a %d %b %Y} (IST) ---")
-    print(f"{'issue':<30}{'window':<16}{'upper':>8}{'1 lot':>10}{'IG GMP':>9}{'IW GMP':>9}{'sub':>8}{'retail':>8}  stage / digest")
+    print(f"{'issue':<30}{'window':<16}{'upper':>8}{'1 lot':>10}{'IG GMP':>9}{'IM GMP':>9}{'sub':>8}{'retail':>8}  stage / digest")
     for i in live:
         ig_g = i["gmp"][-1] if i.get("gmp") else None
         iw_r = by_issue.get(id(i))
@@ -419,7 +526,7 @@ def live_issues_from_db(conn, today: date) -> list[dict]:
     with conn.cursor() as cur:
         cur.execute(
             """SELECT id AS issue_id, investorgain_id AS ig_id, name, open_date, close_date,
-                      price_band_high, board
+                      listing_date, price_band_high, board, ipomarket_url
                FROM issues
                WHERE board IN ('mainboard', 'sme') AND investorgain_id IS NOT NULL
                  AND open_date BETWEEN %s AND %s""",
@@ -442,6 +549,23 @@ def light_once(conn, today: date) -> str:
     by_ig = {k["ig_id"]: k for k in known}
     now = datetime.now(iw.IST)
     notes = []
+
+    with db.RunLog(conn, "ipomarket-live") as log:
+        log.ok_if_seen = True
+        try:
+            im_rows = im.fetch_gmp(today)
+        except (im.ParseError, base.FetchError) as exc:
+            im_rows = []
+            log.error = f"{type(exc).__name__}: {exc}"
+            notes.append(f"IPO Market failed: {exc}")
+        write_ipomarket(conn, im_rows, known, today, log)
+        notes.append(f"IPO Market {log.written} new")
+
+    with db.RunLog(conn, "chittorgarh-anchor") as log:
+        log.ok_if_seen = log.ok_if_idle = True
+        filled = fill_missing_anchors(conn, today, log)
+        if filled:
+            notes.append("; ".join(filled))
 
     with db.RunLog(conn, "investorgain-light") as log:
         log.ok_if_seen = True
@@ -478,17 +602,6 @@ def light_once(conn, today: date) -> str:
             notes.append(f"subscription failed: {exc}")
         write_subscription(conn, subs, log)
         notes.append(f"subscription {log.written} new")
-
-    with db.RunLog(conn, "ipowatch-live") as log:
-        log.ok_if_seen = True
-        try:
-            iw_rows = iw.parse_live(base.get(iw.LIVE_URL), today)
-        except (iw.ParseError, base.FetchError) as exc:
-            iw_rows = []
-            log.error = f"{type(exc).__name__}: {exc}"
-            notes.append(f"IPO Watch failed: {exc}")
-        write_ipowatch(conn, iw_rows, [k for k in known if k["board"] == "mainboard"], log)
-        notes.append(f"IPO Watch {log.written} new")
 
     frozen = [f for f in freeze_t_minus_1(conn, today) + freeze_close_day(conn, today) if "skipped" not in f]
     if frozen:
@@ -549,12 +662,14 @@ def main() -> None:
     print(f"InvestorGain: {len(main_issues)} live mainboard issues, {len(ig_issues) - len(main_issues)} SME")
     for p in ig_problems:
         print(f"  could not read: {p}")
+
     try:
-        iw_rows = iw.parse_live(base.get(iw.LIVE_URL, use_cache=args.use_cache), today)
-        print(f"IPO Watch:    {len(iw_rows)} rows in the live mainboard table")
-    except (iw.ParseError, base.FetchError) as exc:
-        iw_rows = []
-        print(f"IPO Watch:    FAILED - {exc}")
+        im_rows = im.fetch_gmp(today, use_cache=args.use_cache)
+        print(f"IPO Market:   {len(im_rows)} rows in the GMP tables "
+              f"({sum(1 for r in im_rows if r['board'] == 'mainboard')} mainboard)")
+    except (im.ParseError, base.FetchError) as exc:
+        im_rows = None
+        print(f"IPO Market:   FAILED - {exc}")
 
     try:
         subs = ig.fetch_subscription(use_cache=args.use_cache)
@@ -575,11 +690,18 @@ def main() -> None:
                 for rec in ig_issues:
                     rec["issue_id"] = ids[rec["ig_id"]]
                 print(f"\nupserted {len(ids)} issues, {getattr(log, 'gmp_new', 0)} new InvestorGain GMP readings")
-            with db.RunLog(conn, "ipowatch-live") as log:
-                unmatched = write_ipowatch(conn, iw_rows, main_issues, log)
-                print(f"wrote {log.written} IPO Watch GMP readings")
+            with db.RunLog(conn, "ipomarket-live") as log:
+                log.ok_if_seen = True
+                if im_rows is None:
+                    log.error = "IPO Market page failed"
+                unmatched = write_ipomarket(conn, im_rows or [], live_issues_from_db(conn, today), today, log)
+                print(f"wrote {log.written} IPO Market GMP readings")
                 if unmatched:
-                    print(f"  IPO Watch rows not matched to an InvestorGain issue: {', '.join(unmatched)}")
+                    print(f"  IPO Market rows not matched to a tracked issue: {', '.join(unmatched)}")
+            with db.RunLog(conn, "chittorgarh-anchor") as log:
+                log.ok_if_seen = log.ok_if_idle = True
+                for f in fill_missing_anchors(conn, today, log):
+                    print(f"anchor: {f}")
             with db.RunLog(conn, "investorgain-subscription") as log:
                 n = write_subscription(conn, subs, log)
                 print(f"subscription: {n} issues matched, {log.written} changed readings written")
@@ -588,7 +710,7 @@ def main() -> None:
             for f in frozen:
                 print(f"snapshot: {f}")
 
-    board(main_issues, iw_rows, today)
+    board(main_issues, [r for r in (im_rows or []) if r["board"] == "mainboard"], today)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import { db, within } from "@/lib/db";
 import { todayIST } from "@/lib/format";
 import { refreshSubscription } from "@/lib/subscription";
 import { startWorkflow, WORKFLOWS } from "@/lib/github";
+import { sendMessage } from "@/lib/telegram";
 
 // The clock for everything that has to happen on time. A Supabase cron job
 // (pg_cron + pg_net, see scripts/supabase_cron.sql) calls these URLs, because
@@ -36,10 +37,42 @@ function marketHours(): boolean {
   return !["Sat", "Sun"].includes(parts.weekday) && minutes >= 9 * 60 && minutes <= 17 * 60 + 45;
 }
 
+// Every dispatch is logged as a "github-dispatch" run, so the admin dashboard
+// shows when GitHub stops taking jobs. When it goes from working to failing,
+// the admin gets one Telegram message (not one per hour).
+async function logDispatch(job: string, ok: boolean, message: string | null) {
+  const sql = db();
+  const [prev] = await within(
+    sql<{ status: string }[]>`SELECT status FROM scrape_run WHERE source = 'github-dispatch' ORDER BY started_at DESC LIMIT 1`,
+    5000,
+    "dispatch log",
+  ).catch(() => [] as { status: string }[]);
+  await within(
+    sql`INSERT INTO scrape_run (source, finished_at, status, rows_seen, rows_written, message)
+        VALUES ('github-dispatch', now(), ${ok ? "ok" : "error"}, 1, ${ok ? 1 : 0}, ${message})`,
+    5000,
+    "dispatch log",
+  ).catch(() => undefined);
+  const turnedBad = !ok && prev?.status !== "error";
+  if (turnedBad || (ok && message)) {
+    const text = ok
+      ? `IPO Copilot: GitHub had switched off the scheduled jobs. Switched back on: ${message}.`
+      : `IPO Copilot: GitHub refused to start the "${job}" job, so GMP and IPO data have stopped updating.\n${message ?? ""}\nFix: check the Actions tab on GitHub and the GITHUB_DISPATCH_TOKEN on Vercel.`;
+    const admins = await within(
+      sql<{ chat: string }[]>`SELECT telegram_chat_id::text AS chat FROM app_users WHERE is_admin AND telegram_chat_id IS NOT NULL`,
+      5000,
+      "admins",
+    ).catch(() => [] as { chat: string }[]);
+    for (const a of admins) await sendMessage(Number(a.chat), text);
+  }
+}
+
 async function dispatch(job: string) {
   const r = await startWorkflow(job);
+  const healed = r.reenabled?.length ? r.reenabled.join(", ") : null;
+  await logDispatch(job, r.ok, r.ok ? healed : `${r.error ?? "failed"}${r.detail ? ` - ${r.detail.slice(0, 200)}` : ""}`);
   if (!r.ok) return NextResponse.json({ ok: false, error: r.error, detail: r.detail }, { status: r.status });
-  return NextResponse.json({ ok: true, started: WORKFLOWS[job].file });
+  return NextResponse.json({ ok: true, started: WORKFLOWS[job].file, reenabled: r.reenabled });
 }
 
 async function handle(req: NextRequest, job: string) {

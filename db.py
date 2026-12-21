@@ -98,6 +98,9 @@ class RunLog:
         elif self.written == 0 and getattr(self, "ok_if_seen", False) and self.seen > 0:
             # frequent refreshes often find nothing new - that's not a failure
             status, message = "ok", "no changes since last run"
+        elif self.written == 0 and self.seen == 0 and getattr(self, "ok_if_idle", False):
+            # a backup step with nothing to fill - normal, not a failure
+            status, message = "ok", "nothing to do"
         elif self.written == 0:
             status, message = "empty", "scraper completed but wrote nothing"
         else:

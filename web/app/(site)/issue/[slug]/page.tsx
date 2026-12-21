@@ -18,7 +18,7 @@ import {
   times,
   todayIST,
 } from "@/lib/format";
-import { getIssue, matchesFor, rulesFor, type GmpPoint, type SubPoint } from "@/lib/queries";
+import { getIssue, GMP_LABEL, GMP_SOURCES, matchesFor, primaryGmp, rulesFor, type GmpPoint, type SubPoint } from "@/lib/queries";
 import { getViewer, viewerId } from "@/lib/viewer";
 import { logEvent } from "@/lib/events";
 import { Fold, LockedFold } from "@/components/Fold";
@@ -38,7 +38,7 @@ import BrokerLinks from "@/components/BrokerLinks";
 
 export const dynamic = "force-dynamic";
 
-const LABEL: Record<string, string> = { investorgain: "InvestorGain", ipowatch: "IPO Watch" };
+const LABEL = GMP_LABEL;
 const LOT_LABEL: Record<string, [string, string]> = {
   "Retail (min)": ["Retail", "smallest bid"],
   "Retail (max)": ["Retail", "largest bid"],
@@ -116,20 +116,22 @@ export default async function IssuePage({
   const digest = match !== undefined;
   const threshold = rules?.gmp_pct_min ?? null;
 
-  // GMP: InvestorGain is the headline, IPO Watch the cross-check
+  // GMP: IPO Market is the headline; InvestorGain / IPO Watch are fallbacks
+  // and the cross-check
   const bySource = (src: string) => gmp.filter((p) => p.source === src);
-  const ig = bySource("investorgain");
-  const iw = bySource("ipowatch");
-  const primary = ig.length ? ig : iw;
+  const lastOf = GMP_SOURCES.map((s) => bySource(s).at(-1)).filter((p): p is (typeof gmp)[number] => !!p);
+  const head = primaryGmp(lastOf);
+  const primary = head ? bySource(head.source) : [];
   const latest = primary[primary.length - 1] ?? null;
   const prev = latest ? latestBefore(primary, istMidnight(today)) : null;
   const delta = latest && prev && prev !== latest ? latest.gmp_pct - prev.gmp_pct : null;
-  const otherLatest = (ig.length ? iw : [])[iw.length - 1] ?? null;
+  const otherLatest = lastOf.find((p) => p.source !== head?.source) ?? null;
   const sticky = digest && match.sticky && match.reasons.length === 0;
 
   const series: Series[] = [
-    { key: "investorgain", label: "InvestorGain", colorVar: "--series-1", points: ig },
-    { key: "ipowatch", label: "IPO Watch", colorVar: "--series-2", points: iw },
+    { key: "ipomarket", label: "IPO Market", colorVar: "--series-1", points: bySource("ipomarket") },
+    { key: "investorgain", label: "InvestorGain", colorVar: "--series-2", points: bySource("investorgain") },
+    { key: "ipowatch", label: "IPO Watch", colorVar: "--series-3", points: bySource("ipowatch") },
   ]
     .filter((s) => s.points.length)
     .map((s) => ({
@@ -434,7 +436,7 @@ export default async function IssuePage({
             />
             <p className="xs muted" style={{ marginTop: 10 }}>
               {latest ? `Latest ${LABEL[latest.source]} ${fmtWhen(latest.observed_at, today)}` : ""}
-              {otherLatest ? ` · IPO Watch ${pct(otherLatest.gmp_pct)} ${fmtWhen(otherLatest.observed_at, today)}` : ""}
+              {otherLatest ? ` · ${LABEL[otherLatest.source]} ${pct(otherLatest.gmp_pct)} ${fmtWhen(otherLatest.observed_at, today)}` : ""}
             </p>
             <details className="more">
               <summary>All readings ({gmp.length})</summary>

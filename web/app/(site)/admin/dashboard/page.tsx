@@ -18,6 +18,9 @@ const ago = (d: Date | string | null) => {
   return m < 60 ? `${m}m ago` : m < 48 * 60 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 };
 const SOURCE_LABEL: Record<string, string> = {
+  "github-dispatch": "GitHub jobs started",
+  "ipomarket-live": "GMP (IPO Market)",
+  "chittorgarh-anchor": "Anchor book backup (Chittorgarh)",
   "investorgain-light": "Hourly GMP (InvestorGain)",
   "investorgain-live": "Full refresh (twice daily)",
   "investorgain-subscription": "Live subscription",

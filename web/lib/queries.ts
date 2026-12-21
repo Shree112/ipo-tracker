@@ -2,8 +2,30 @@ import { unstable_cache } from "next/cache";
 import { db, within } from "./db";
 import { toISODate, todayIST } from "./format";
 
+export type GmpSource = "ipomarket" | "investorgain" | "ipowatch";
+
+// Preference order. IPO Market is the primary GMP source (since Dec 2026);
+// InvestorGain and IPO Watch are fallbacks and cross-checks.
+export const GMP_SOURCES: GmpSource[] = ["ipomarket", "investorgain", "ipowatch"];
+export const GMP_LABEL: Record<string, string> = { ipomarket: "IPO Market", investorgain: "InvestorGain", ipowatch: "IPO Watch" };
+const rank = (s: string) => {
+  const k = GMP_SOURCES.indexOf(s as GmpSource);
+  return k < 0 ? 9 : k;
+};
+
+/** The reading to headline from one-latest-per-source: the preferred source
+ *  among those that are fresh (within 36h of the newest reading), so a source
+ *  that stopped updating gives way to one that didn't. */
+export function primaryGmp<T extends { source: string; observed_at: Date | string }>(list: T[] | null | undefined): T | null {
+  if (!list?.length) return null;
+  const at = (x: T) => new Date(x.observed_at).getTime();
+  const newest = Math.max(...list.map(at));
+  const fresh = list.filter((x) => newest - at(x) <= 36 * 3600_000);
+  return [...fresh].sort((a, b) => rank(a.source) - rank(b.source))[0] ?? null;
+}
+
 export type GmpPoint = {
-  source: "investorgain" | "ipowatch";
+  source: GmpSource;
   observed_at: Date;
   gmp_amount: number;
   gmp_pct: number;
@@ -127,9 +149,11 @@ const ISSUE_COLUMNS = `
   (SELECT json_agg(v) FROM (
      SELECT g.gmp_pct AS v FROM gmp_history g
      WHERE g.issue_id = i.id AND g.gmp_pct IS NOT NULL
-       AND g.source = CASE WHEN EXISTS (SELECT 1 FROM gmp_history x
-                                        WHERE x.issue_id = i.id AND x.source = 'investorgain')
-                           THEN 'investorgain' ELSE 'ipowatch' END
+       AND g.source = (SELECT x.source FROM gmp_history x
+                       WHERE x.issue_id = i.id AND x.gmp_pct IS NOT NULL
+                       ORDER BY (x.observed_at > now() - interval '36 hours') DESC,
+                                CASE x.source WHEN 'ipomarket' THEN 0 WHEN 'investorgain' THEN 1 ELSE 2 END
+                       LIMIT 1)
      ORDER BY g.observed_at DESC LIMIT 20) t) AS spark
 `;
 
@@ -265,7 +289,7 @@ const cachedIssue = unstable_cache(
     // history for context: how issues with a similar day-before GMP opened
     const refGmp =
       snaps.find((x) => x.phase === "t_minus_1")?.gmp_pct ??
-      (issue.gmp_latest?.find((g) => g.source === "investorgain") ?? issue.gmp_latest?.[0])?.gmp_pct ??
+      primaryGmp(issue.gmp_latest)?.gmp_pct ??
       null;
     const history = refGmp === null ? null : pickBand(bands, refGmp);
     const chatter: Chatter | null = chatterRows[0] ?? null;

@@ -98,7 +98,9 @@ def _latest_gmp(conn, issue_id: int) -> dict | None:
     with conn.cursor() as cur:
         cur.execute("""SELECT gmp_amount, gmp_pct, observed_at FROM gmp_history
                        WHERE issue_id = %s AND gmp_amount IS NOT NULL
-                       ORDER BY (source = 'investorgain') DESC, observed_at DESC LIMIT 1""", (issue_id,))
+                       ORDER BY (observed_at > now() - interval '36 hours') DESC,
+                                CASE source WHEN 'ipomarket' THEN 0 WHEN 'investorgain' THEN 1 ELSE 2 END,
+                                observed_at DESC LIMIT 1""", (issue_id,))
         return cur.fetchone()
 
 
